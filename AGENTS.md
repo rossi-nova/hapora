@@ -45,12 +45,17 @@ Linux（Ubuntu 26.04 / Typora 1.14.9，WSL2）均有真机验收，Fedora / Arch
     只允许在其中使用 `__HAPORA_*__` 形式的占位符，且每个占位符全文件只出现一次。
   - 自校验放行必须**同时保留读取层（fs）与哈希层（crypto.createHash）**：
     两层各自都足以单独通过校验，互为兜底。
-  - `publicDecrypt` 接管（Windows/Linux）**只能在解密抛错时返回伪造载荷，解密成功一律原样透传**，
-    绝不按明文形状（是否 JSON / 是否以 `{` 开头）去猜。因为 Typora 启动约 9 分钟后有一道周期性 RSA
+  - `publicDecrypt` 接管（Windows/Linux）**只对输入恰好等于本工具写入的许可证标记字节时返回伪造载荷；
+    其余输入必须与原生行为完全一致（解密成功原样透传、解密失败原样抛错）**，绝不按明文形状
+    （是否 JSON / 是否以 `{` 开头）去猜。因为 Typora 启动约 9 分钟后有一道周期性 RSA
     自检（`Math.random() >= 0.8` 触发，日志 `2nd <随机数>`，定时器实测 `530469ms`）：用固定密文解密、
     期望得到一段固定的 **100 字节非 JSON** 明文再做 `Buffer.equals`。按形状猜会把这段合法明文也换成
     许可证 JSON ⇒ 自检失败 ⇒ 撤销激活并清空 `SLicense`，现象是「激活后能用几分钟到几小时才掉」，
-    **启动验收（只等 6s）在原理上测不到**——只能靠「接管对所有合法输入透明」保证。详见 ADR-014。
+    **启动验收（只等 6s）在原理上测不到**——只能靠「接管对所有合法输入透明」保证。详见 ADR-014 / ADR-015。
+  - 补丁模板首行带 `/* hapora-patch-rev: <模板 sha256 前 12 位> */`（`src/patch.ts` 现算并回填）。
+    `pnpm hack --status` 会对比安装目录里的 rev 与当前模板：**不一致就是「安装了旧补丁」**，
+    现象与「新版本又被反激活」完全相同——先重跑 `pnpm hack`，别急着怀疑上游新机制。
+    改动 `src/inject/patch.js` 或切换 `pnpm hack` 路径后必须重新执行 `pnpm hack`。
   - 伪造载荷里的 `fingerprint`（Windows/Linux）**必须逐字符等于客户端自己算的那一份**，即
     `Base64(SHA256(machineId + "typora"))[0..10].replace(/[/=+-]/g, "a")`——Windows 的 `machineId`
     是 `MachineGuid`，Linux 是 `/etc/machine-id`（回退 `/var/lib/dbus/machine-id`）；

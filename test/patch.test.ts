@@ -17,7 +17,7 @@ import * as nodeCrypto from "node:crypto";
 import * as nodeStream from "node:stream";
 import { EventEmitter } from "node:events";
 
-import { inject, loadTemplate, PATCH_BEGIN, PATCH_END, LICENSE_MARKER } from "../src/patch.js";
+import { inject, loadTemplate, PATCH_BEGIN, PATCH_END, LICENSE_MARKER, patchRevision, readPatchRevision } from "../src/patch.js";
 import { DEFAULTS } from "../src/config.js";
 
 /** 假的入口原文：inject() 按它现算自校验基准（SELF_SHA256 / SELF_B64 / SELF_LEN）。 */
@@ -205,12 +205,19 @@ test("hapora 标记密文：解密抛错 → 返回伪造许可证载荷", () =>
   assert.ok(parsed.fingerprint, "伪造载荷必须带 fingerprint");
 });
 
-test("空 Buffer / 长度非法的密文 → 一律落回伪造载荷，不抛错", () => {
+test("非标记的非法密文：解密抛错时原样抛出（不得悄悄换成伪造载荷）", () => {
   const r = runPatch();
   for (const bad of [Buffer.alloc(0), Buffer.alloc(1, 1), Buffer.alloc(255, 3), Buffer.alloc(257, 4)]) {
-    const out = r.crypto.publicDecrypt("KEY", bad);
-    assert.doesNotThrow(() => JSON.parse(out.toString("utf8")), `长度 ${bad.length} 应返回合法 JSON`);
+    assert.throws(
+      () => r.crypto.publicDecrypt("KEY", bad),
+      /DATA_LEN_NOT_EQUAL_TO_MOD_LEN/,
+      `长度 ${bad.length} 不是本工具写入的标记，必须与原生一致地抛错`,
+    );
   }
+  // 长度与标记相同、内容不同也不行
+  const near = Buffer.from(LICENSE_MARKER, "utf8");
+  near[0] ^= 0x01;
+  assert.throws(() => r.crypto.publicDecrypt("KEY", near), /DATA_LEN_NOT_EQUAL_TO_MOD_LEN/);
 });
 
 test("配置里的邮箱与序列号会进入伪造载荷", () => {
@@ -372,10 +379,19 @@ test("每个占位符在模板里只出现一次（渲染契约）", () => {
   for (const slot of [
     "__HAPORA_SELF_SHA256__", "__HAPORA_SELF_B64__", "__HAPORA_SELF_LEN__",
     "__HAPORA_ENTRY__", "__HAPORA_MARKER__", "__HAPORA_LICENSE_KEY__", "__HAPORA_EMAIL__",
+    "__HAPORA_PATCH_REV__",
   ]) {
     const n = template.split(slot).length - 1;
     assert.equal(n, 1, `${slot} 必须恰好出现一次，实际 ${n} 次`);
   }
+});
+
+test("补丁版本戳：渲染产物里的 rev 等于模板指纹，可从已注入入口读回", () => {
+  const result = selfBaseline();
+  assert.match(result.revision, /^[0-9a-f]{12}$/);
+  assert.equal(readPatchRevision(result.patched), result.revision);
+  assert.equal(result.revision, patchRevision(loadTemplate()));
+  assert.equal(readPatchRevision(FAKE_ENTRY), null, "未注入的入口读不出 rev");
 });
 
 test("渲染后不得残留任何占位符", () => {

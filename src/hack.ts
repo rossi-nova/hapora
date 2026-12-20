@@ -31,7 +31,7 @@ import { tmpdir } from "node:os";
 import { pack, readEntry, readMain, unpack } from "./asar.js";
 import * as tp from "./typora.js";
 import { loadConfig, LICENSE_SHAPE, repoRoot, type Config } from "./config.js";
-import { inject, isPatched, stripPatch, loadTemplate } from "./patch.js";
+import { inject, isPatched, stripPatch, loadTemplate, patchRevision, readPatchRevision } from "./patch.js";
 import { rmTreeBestEffort } from "./fsx.js";
 
 const argv = process.argv.slice(2);
@@ -87,8 +87,18 @@ function printStatus(install: tp.TyporaInstall, config: Config): void {
   if (tp.asarPatchSupported()) {
     try {
       const entry = readMain(install.target);
-      const patched = isPatched(readEntry(install.target, entry));
-      say(`  入口文件    ${entry}  ${patched ? "（已注入补丁）" : "（原始）"}`);
+      const entrySource = readEntry(install.target, entry);
+      const patched = isPatched(entrySource);
+      const currentRev = patchRevision();
+      if (patched) {
+        const installedRev = readPatchRevision(entrySource);
+        say(`  入口文件    ${entry}  （已注入补丁，rev ${installedRev ?? "未知"}；当前 rev ${currentRev}）`);
+        if (installedRev !== currentRev) {
+          say(`  ! 已安装的补丁不是当前仓库版本：请重跑 pnpm hack 更新补丁`);
+        }
+      } else {
+        say(`  入口文件    ${entry}  （原始）`);
+      }
       if (existsSync(install.backup)) {
         const backedEntry = readMain(install.backup);
         if (backedEntry !== entry) say(`  ! 备份记录的是另一个入口：${backedEntry}（下次 hack 会刷新备份）`);
@@ -223,7 +233,7 @@ async function doHack(
     const original = stripPatch(readEntry(source, entryName));
     if (isPatched(original)) throw new Error("备份里的入口文件已含补丁，请先回滚");
     const result = inject(entryName, original, loadTemplate(), config);
-    ok(`入口 ${entryName}：原始 ${Buffer.byteLength(original)}B → 注入后 ${result.selfLen}B`);
+    ok(`入口 ${entryName}：原始 ${Buffer.byteLength(original)}B → 注入后 ${result.selfLen}B（补丁 rev ${result.revision}）`);
 
     // 3. 打包到临时目录 —— 全程在本用户可写的目录里做，不碰安装目录
     const work = mkdtempSync(join(tmpdir(), "hapora-"));

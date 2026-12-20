@@ -34,6 +34,7 @@ const SLOT = {
   marker: "__HAPORA_MARKER__",
   key: "__HAPORA_LICENSE_KEY__",
   email: "__HAPORA_EMAIL__",
+  rev: "__HAPORA_PATCH_REV__",
 } as const;
 
 const LEN_PLACEHOLDER = "00000000";
@@ -49,6 +50,19 @@ export function loadTemplate(): string {
     if (!source.includes(slot)) throw new Error(`补丁模板缺少占位符 ${slot}`);
   }
   return source;
+}
+
+/** 补丁模板的版本指纹：模板任何改动都会改变它，用于识别「安装目录里的旧补丁」。 */
+export function patchRevision(template = loadTemplate()): string {
+  return createHash("sha256").update(template).digest("hex").slice(0, 12);
+}
+
+const REVISION_RE = /\/\* hapora-patch-rev: ([0-9a-f]{12}) \*\//;
+
+/** 从已注入的入口源码里读出补丁版本；未打过补丁或格式不符返回 null。 */
+export function readPatchRevision(source: string): string | null {
+  const m = REVISION_RE.exec(source);
+  return m ? m[1] : null;
 }
 
 /** 从（可能已打过补丁的）入口源码中剥出原始内容 */
@@ -69,6 +83,7 @@ export interface InjectResult {
   patched: string;
   selfSha256: string;
   selfLen: number;
+  revision: string;
 }
 
 /** 渲染补丁并注入到入口源码最前面 */
@@ -80,6 +95,7 @@ export function inject(
 ): InjectResult {
   const bytes = Buffer.from(original, "utf-8");
   const selfSha256 = createHash("sha256").update(bytes).digest("hex");
+  const revision = patchRevision(template);
 
   const rendered = template
     .replaceAll(SLOT.sha256, selfSha256)
@@ -88,6 +104,7 @@ export function inject(
     .replaceAll(SLOT.marker, LICENSE_MARKER)
     .replaceAll(SLOT.key, config.licenseCode)
     .replaceAll(SLOT.email, config.email)
+    .replaceAll(SLOT.rev, revision)
     .replaceAll(SLOT.len, LEN_PLACEHOLDER);
 
   const occurrences = rendered.split(LEN_PLACEHOLDER).length - 1;
@@ -105,7 +122,7 @@ export function inject(
     throw new Error("长度回填后字节数发生变化");
   }
 
-  return { patched, selfSha256, selfLen };
+  return { patched, selfSha256, selfLen, revision };
 }
 
 /** 写进许可证存储的值（Windows 上是注册表 SLicense）：明文标记的 base64 + 状态 + 日期 */

@@ -311,15 +311,63 @@ DEBUG 12:42:45 530655  [renewLicense]: license renewed
 自检用的固定密文与期望明文**不是明文存储**（搜不到 `MIIBIj` / `BEGIN PUBLIC` 等特征），
 因此无法离线复现这道检查，必须运行时观测——这也是本节结论以探针实测为主的原因。
 
-**正确的接管判据**：`publicDecrypt` **解密抛错才伪造，成功一律原样放行**。
+**正确的接管判据**（ADR-014 → ADR-015）：`publicDecrypt` **解密成功一律原样放行**；
+解密抛错时**只对输入恰好等于本工具写入的许可证标记字节的调用**返回伪造载荷，其余非法输入原样抛错。
 这样两类调用都正确——真实许可证（JSON）与自检密文（固定明文）都透明通过，
-只有本工具写入的非法标记（18 字节，必抛 `DATA_LEN_NOT_EQUAL_TO_MOD_LEN`）才落入伪造分支。
-详见 ADR-014。
+只有本工具写入的非法标记（18 字节，必抛 `DATA_LEN_NOT_EQUAL_TO_MOD_LEN`）才落入伪造分支；
+同时上游若新增「用非法密文验证解密函数会抛错」的探测，也会看到与原生完全一致的异常。
+详见 ADR-014 / ADR-015。
 
 > 平台相关性：修复落在 Windows / Linux **共用**的 `src/inject/patch.js` 上，因此 Linux 在代码层面
 > 同样拿到这个修复（这是事实，不是推断）；但 Linux 是否也有这道 530s 自检、行为是否与 Windows 一致，
 > **尚未在 Linux 真机观测**——ADR-013 那轮只验收了启动路径。macOS 版走 Mach-O 路线、进程内没有
 > JS 层，不存在 `publicDecrypt` 接管，不受这道闸影响。
+
+## 6.2 2026-12-20 复核：旧补丁挂账与「更深反激活手段」巡查（Typora 1.14.10）
+
+**现场**：本机已经装了 `pnpm hack` 的 Typora 在 2026-12-20 14:08 启动后 530606ms 出现
+`2nd 0.88133878423206` → `onUnfillLicense`，注册表 `SLicense` 被清空——与 §6.1 描述的现象逐字一致。
+但比对安装目录的 `app.asar` 内入口可以发现：它仍然是 2026-09-27 注入的**旧补丁**，判据还是
+「明文不以 `{` 开头才放行」（不含 ADR-014 的修复）。说明这次复发的直接原因是
+**安装产物没跟着仓库更新**，而不是上游新增了反激活机制。重跑 `pnpm hack --yes` 换成当前模板后，
+启动验收通过；随后用沙箱副本 + 探针做了下面的运行期复核。另外，同一台机器在 14:28 启动的真实安装
+（已换用 ADR-014 修复版补丁）于 530595ms 自然触发了低值分支：`2nd 0.3878589292505651` →
+`pure js failed` → `pure = false` → `renew` → `[L] pass` → `license renewed`，无 `onUnfillLicense`，
+`SLicense` 保留——这是修复版补丁在真实安装上活过周期性检查的直接证据。
+为让这类「旧补丁挂账」可被秒查，仓库新增了补丁版本戳与 `--status` 对比（ADR-016）。
+
+**沙箱副本复核方法**：复制整套安装目录 → 用当前模板重新注入（同样算出正确的自校验基准）→
+在执行 Typora 业务代码前挂探针（Hook `crypto.publicDecrypt` / `Buffer.equals` / `Math.random` /
+`setTimeout` / `fs` / `electron.net.request` / `ipcMain` / `app` 事件 / 子进程）→
+在探针里把 `app.getPath("appData"/"userData")` 重定向到临时目录后启动副本。通过环境变量把
+`Math.random()` 固定为 `0.99`（高值分支）或 `0.1`（低值分支），并把长定时器压缩到 12s
+（是否压缩只影响触发时刻，回调代码相同）。主要观测：
+
+| 观测项 | 结果 |
+|---|---|
+| 启动时注册的长定时器 | 只有一条 `setTimeout(530469ms)`（`atom.compiled.dist.jsc @57155`），每次启动触发一次、不重排；其余 20s/30s/40s 是 UI / 网络超时类定时器 |
+| 高值分支（`0.99`） | `2nd 0.99` → `publicDecrypt(256B, head a8a390dd…)` → 100 字节明文 `pvyXd…` → `Buffer.equals === true`；无 `onUnfillLicense`，`SLicense` 保留，进程存活（探针把 530469ms 定时器压缩为 12s；触发的是同一条回调） |
+| 低值分支（`0.1`） | `2nd 0.1` → 重读 `SLicense` → `pure js failed dec failed: Invalid padding: missing leading zero` → `pure = false` → `renew` → `[L] pass` → `license renewed`；无 unfill |
+| 非文件网络请求 | 全生命周期只有 `POST https://dian.typora.com.cn/api/client/renew`（启动时）与 `GET https://typoraio.cn/releases/windows_64.json`（约 3s）；没有周期性 server validate，也没有 renderer 的 license 请求 |
+| 自校验文件读取 | 启动仅 `promises.readFile(package.json)` + `promises.readFile(launch.dist.js)`；没有 raw `app.asar` 读取，也没有对 `atom.compiled.dist.jsc` 的二次哈希 |
+| 原生性 / 身份探测 | 没有对 `crypto.publicDecrypt` / `crypto.createHash` / `fs.readFileSync` 调用 `Function.prototype.toString`；没有比较函数引用或 `.name` / `.length` 的迹象 |
+| IPC | `license.*` / `addLicense` / `removeLicense` 等 handler 均注册但运行期未被调用；无 renderer→main 的 license 消息 |
+| 电源 / 焦点事件 | `powerMonitor` 仅向窗口转发 `suspend/resume/lock-screen/unlock-screen`，与许可证逻辑无关 |
+| 明文标记 | 启动时 `publicDecrypt` 收到 18 字节 `@@HAPORA_LICENSE@@`（长度非法必抛错）；高值分支收到 256 字节固定密文；未观察到以非法密文做「应抛错」探测 |
+
+**结论**：在当前 `1.14.10` 上，除 §6.1 的 530s 周期性检查（两条分支）外，没有发现第三条
+「运行期反激活闸」。低值分支会重跑整套本地校验 + 续期，高值分支只检验 `publicDecrypt` 返回值；
+两者都被当前补丁覆盖。剩余的两个理论风险与硬化方向：
+
+1. **「非法输入应抛错」探测**（本次已加固，ADR-015）：旧判据对任何解密失败都返回伪造载荷；
+   若上游将来用非法密文验证「解密函数必须抛错」，就会被识破。现判据改为只对标记字节伪造，
+   其余非法输入原样抛错。
+2. **纯 JS RSA 分支（`jsDecrypt`）**：低值分支会先尝试纯 JS 解密，标记因填充非法回退原生
+   `publicDecrypt`。若某版本让 `pure = true` 成功（不回退原生），hook 会落空——日志会出现
+   `pure = true`；届时需要直接接管字节码内的 `jsDecrypt`（当前未触发，暂不处理）。
+3. **旧补丁挂账**（本次已加固，ADR-016）：安装目录里的补丁模板可能是旧版本，
+   现象与「激活后一段时间掉激活」完全相同；`pnpm hack --status` 现在会比较模板指纹并提示重跑。
+   社区/自测遇到「再次失效」时，第一步应确认安装目录里的补丁 rev 与当前仓库一致。
 
 ## 7. 试用期
 
@@ -336,7 +384,7 @@ DEBUG 12:42:45 530655  [renewLicense]: license renewed
 | 位置 | 作用 |
 |---|---|
 | `fs.readFile(Sync)` / `fs.promises.readFile` + `crypto.createHash` | 把入口文件的读取「倒带」回随包发布的内容 / 直接返回基准哈希 ⇒ 通过第 6 节的自校验 |
-| `crypto.publicDecrypt` | **解密抛错才**返回本地构造的许可证 JSON（成功一律原样放行，含 §6.1 的自检密文），且 `fingerprint` 必须等于客户端自己算的那一份（§4.1）⇒ `[L] pass` / `hasL: true` |
+| `crypto.publicDecrypt` | 解密成功原样透传（含 §6.1 的自检密文）；**仅当输入恰好是本工具标记字节且解密抛错时**返回本地构造的许可证 JSON，其余非法输入原样抛错；且 `fingerprint` 必须等于客户端自己算的那一份（§4.1）⇒ `[L] pass` / `hasL: true` |
 | `electron.net.request` | 让续期返回 `{success:true}` ⇒ 不被 `onUnfillLicense` 打回；让更新 JSON 回报当前版本 ⇒ 无更新弹窗 |
 
 三者都不需要网关、不需要 hosts、不需要改字节码。
@@ -349,7 +397,7 @@ DEBUG 12:42:45 530655  [renewLicense]: license renewed
 **启动验收的能力边界**：验收只看启动后 6s 的窗口，因此只能兜住「启动即失败」类的不兼容。
 像 §6.1 那样**延迟约 9 分钟、且按 1/5 概率触发**的运行期检查，启动验收在原理上就测不到
 ——这类路径只能靠「接管语义本身对所有合法输入透明」来保证，而不是靠验收。
-这也是 ADR-014 选择「成功即放行」而非「按明文形状猜测」的原因：前者不依赖对上游检查逻辑的穷举。
+这也是 ADR-014/015 选择「成功即放行 + 只认标记密文」而非「按明文形状猜测」的原因：前者不依赖对上游检查逻辑的穷举。
 
 ---
 

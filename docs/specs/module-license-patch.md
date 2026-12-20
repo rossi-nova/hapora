@@ -29,19 +29,25 @@ Typora 启动约 1s 后会：读 `<asar>/package.json` 取 `main` → 读该文�
 ### 2. 许可证解密接管
 
 - 包装 `crypto.publicDecrypt`。
-- **判据只有一条：解密抛错才返回伪造载荷，解密成功一律原样返回。**
+- **受理规则（ADR-014 / ADR-015）**：
+  1. 解密成功 → 原样返回（真实许可证 JSON 与非 JSON 的自检明文都透明通过）；
+  2. 解密抛错 **且输入恰好等于本工具写入的标记字节** `Buffer.from(LICENSE_MARKER, "utf8")` →
+     返回伪造许可证载荷；
+  3. 解密抛错且输入不是本工具标记 → **原样抛出同一个错误**，不得替换成伪造载荷。
   Typora 用 `publicDecrypt` 做两件事：
   1. 解密许可证密文（明文是许可证 JSON）；
   2. 运行约 9 分钟后的**周期性 RSA 自检**（`Math.random() >= 0.8` 时触发，日志打 `2nd <随机数>`）：
      用内置固定密文解密，期望得到一段固定的**非 JSON** 明文，再做 `Buffer.equals` 比较。
   本工具写进许可证存储的是明文标记（18 字节，长度非法），(1) 必然抛 `DATA_LEN_NOT_EQUAL_TO_MOD_LEN`；
-  (2) 的固定密文合法、解密必然成功。因此「成功即放行」对两类调用都正确：
-  真实许可证与自检明文都透明通过，只有我们自己的标记被替换成伪造载荷。
+  (2) 的固定密文合法、解密必然成功。因此上述规则既放行自检（与真实许可证），
+  又只替换我们自己的标记；同时任何上游的「非法密文应抛错」探测也得到与原生一致的错误。
 - 伪造载荷字段：`deviceId` / `fingerprint` / `email` / `license` / `version` / `date` / `type`。
 - **反例（ADR-014 修复的 bug）**：曾用「明文不以 `{` 开头就返回伪造载荷」作判据。它会把自检的合法
   非 JSON 明文换成许可证 JSON，使 `equals` 比较失败 ⇒ 撤销激活并清空 `SLicense`。
   现象是「激活后能用几分钟到几小时，然后 `SLicense` 被清空」，且启动验收完全测不出来
   （自检在启动约 9 分钟后才跑，`pnpm hack --yes` 只等 6s）。
+- 补丁首行带版本戳 `/* hapora-patch-rev: <模板 sha256 前 12 位> */`（由 `src/patch.ts` 现算回填），
+  供 `pnpm hack --status` 识别安装目录里是否为旧补丁（ADR-016）。
 - `fingerprint` **必须逐字符等于客户端自己算出来的那一份**，否则整份载荷被拒（详见研究报告 §4.1）：
   `Base64(SHA256(MachineGuid + "typora"))[0..10].replace(/[/=+-]/g, "a")`，
   `MachineGuid` 来自 `HKLM\SOFTWARE\Microsoft\Cryptography`（先试 `native-reg`，失败回退 `reg.exe`）。
@@ -73,6 +79,7 @@ Typora 启动约 1s 后会：读 `<asar>/package.json` 取 `main` → 读该文�
   - `__HAPORA_ENTRY__` → 入口文件名（相对 asar 根）
   - `__HAPORA_MARKER__` → 许可证标记明文（同时用作许可证值）
   - `__HAPORA_LICENSE_KEY__` / `__HAPORA_EMAIL__` → 伪造载荷里的序列号与邮箱
+  - `__HAPORA_PATCH_REV__` → 模板指纹（`patchRevision()`，模板 sha256 前 12 位，供陈旧检测）
 - 输出：改写后的入口源码（字符串）。
 - 运行期输出：`typora.log` 中的 `[L] pass` / `[watch L] hasL: true` / `[renewLicense]: license renewed`。
 
@@ -87,7 +94,9 @@ Typora 启动约 1s 后会：读 `<asar>/package.json` 取 `main` → 读该文�
 
 ## 边界条件
 
-- `crypto.publicDecrypt` 收到空 Buffer / 非法 Base64 / 长度不符的密文（抛错）→ 落回伪造载荷。
+- `crypto.publicDecrypt` 收到**本工具标记**（`Buffer.from(LICENSE_MARKER, "utf8")`，长度非法、必抛错）
+  → 返回伪造载荷。
+- `crypto.publicDecrypt` 收到其他非法密文（空 Buffer / 长度不符 / 非标记字节）→ **原样抛错**，与原生一致。
 - `crypto.publicDecrypt` **解密成功但明文不是 JSON**（周期性自检的固定密文）→ 必须原样返回，
   不得替换成伪造载荷。这是 ADR-014 修复的核心：替换会让 Typora 的 `Buffer.equals` 自检失败，
   进而在启动约 9 分钟后撤销激活并清空 `SLicense`。
@@ -116,6 +125,10 @@ Typora 启动约 1s 后会：读 `<asar>/package.json` 取 `main` → 读该文�
 - [x] 在用户持有真实许可证的机器上，`publicDecrypt` 返回真实 JSON 时行为不变（原样放行）。
 - [x] **（ADR-014）解密成功但明文非 JSON 时原样返回**，不替换成伪造载荷
       —— `test/patch.test.ts` 与 `test/regression-selfcheck.test.ts` 以旧/新判据 A/B 钉死。
+- [x] **（ADR-015）非标记的非法密文原样抛错**（空 Buffer / 长度不符 / 与标记等长但内容不同
+      均与原生抛错一致）；只有精确匹配标记字节的输入才返回伪造载荷。
+- [x] **（ADR-016）版本戳**：渲染产物含 `hapora-patch-rev` 且等于当前模板指纹，
+      `readPatchRevision()` 可从已注入入口读回；`pnpm hack --status` 对旧版本戳给出重跑提示。
 - [x] **（ADR-014，真机 · Windows / Typora 1.14.10）`>= 0.8` 自检分支**：沙箱副本 + 强制
       `Math.random()=0.95`，运行超过自检触发点后 `SLicense` 保留、`hasL` 保持 true、无 `onUnfillLicense`、
       进程存活。实测自检定时器 `setTimeout delay=530469ms`（≈8m50s，与 Issue 的「8m51s」吻合）；

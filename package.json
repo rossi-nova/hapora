@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "hack": "tsx src/hack.ts",
-    "test": "tsx --test --test-timeout=15000 test/"
+    "test": "tsx --test --test-timeout=15000 test/patch.test.ts test/regression-selfcheck.test.ts"
   },
   "dependencies": {
     "@electron/asar": "^3.2.0"

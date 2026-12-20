@@ -1,4 +1,5 @@
 /* === hapora license patch === */
+/* hapora-patch-rev: __HAPORA_PATCH_REV__ */
 /*
  * 由 pnpm hack 注入到 Typora 入口文件的最前面（"use strict" 之后，见 src/patch.ts）。
  * 占位符只在下方各出现一次，勿在注释里重复书写。
@@ -11,6 +12,7 @@
 
   var APP_DIR = __dirname;
   var MARKER = "__HAPORA_MARKER__";
+  var MARKER_BYTES = Buffer.from(MARKER, "utf8");
   var ENTRY_NAME = "__HAPORA_ENTRY__";
   var SELF_SHA256 = "__HAPORA_SELF_SHA256__";
   var SELF_B64 = "__HAPORA_SELF_B64__";
@@ -160,26 +162,41 @@
     return h;
   };
 
-  /* ---------- 2. 作废激活校验：只在「解不开」时接管 publicDecrypt ----------
+  /* ---------- 2. 作废激活校验：只接管本工具写入的标记密文 ----------
    * Typora 用 crypto.publicDecrypt 做两件事：
    *   (a) 解密许可证密文 —— 明文是许可证 JSON；
    *   (b) 运行数分钟后的周期性 RSA 自检（Math.random() 命中高值分支时触发，日志打
    *       `2nd <随机数>`）：用一段内置固定密文解密，期望得到一段固定的**非 JSON**明文，
    *       再与内置期望值做 Buffer.equals 比较；不符就撤销激活并清空 SLicense。
    * 我们写进许可证存储的是明文标记（长度/填充都不合法），(a) 的解密必然抛错。
-   * 因此判据只有一条：**解密抛错才返回伪造载荷，解密成功一律原样放行**——
-   * 真实许可证（JSON）与自检密文（固定明文）都透明通过，只有我们自己的标记被替换。
+   * 因此判据有两条：
+   *   1) 解密成功 —— 一律原样放行（真实许可证 JSON 与自检密文都透明通过）；
+   *   2) 解密抛错 —— 只有输入恰好是本工具写入的标记字节时才返回伪造载荷，
+   *      其余非法输入原样抛出错误（与原生行为一致，不给上游任何「非法输入应抛错」
+   *      探测留下可乘之机）。
    * （历史 bug：早期判据是「明文不以 { 开头就伪造」，会把 (b) 的合法自检明文也换成
    *  许可证 JSON，使 equals 比较失败 —— 表现为「用了几分钟到几小时后 SLicense 被清空、
-   *  激活被撤销」。见 docs/DECISIONS.md ADR-014。）
+   *  激活被撤销」。见 docs/DECISIONS.md ADR-014 与 ADR-015。）
    */
+  function isMarkerInput(data) {
+    try {
+      if (!data || typeof data.length !== "number") return false;
+      var b = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      return b.length === MARKER_BYTES.length && b.equals(MARKER_BYTES);
+    } catch (e) {
+      return false;
+    }
+  }
   var origPublicDecrypt = crypto.publicDecrypt;
   crypto.publicDecrypt = function () {
     try {
       return origPublicDecrypt.apply(this, arguments);
     } catch (e) {
-      /* 密文非法（长度不对 / 填充不对）——只可能是我们写入的标记 → 伪造许可证载荷 */
-      return Buffer.from(JSON.stringify(fakeLicense()), "utf8");
+      /* 只有本工具写入的标记密文才伪造；其他非法输入原样抛错 */
+      if (isMarkerInput(arguments[1])) {
+        return Buffer.from(JSON.stringify(fakeLicense()), "utf8");
+      }
+      throw e;
     }
   };
 
